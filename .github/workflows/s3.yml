@@ -1,0 +1,204 @@
+name: S3 Lifecycle Retention
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Confirm applying 730-day expiration"
+        required: true
+        type: choice
+        options:
+          - NO
+          - YES
+        default: NO
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: s3-lifecycle-production
+  cancel-in-progress: false
+
+jobs:
+  apply-lifecycle:
+    name: Apply S3 Lifecycle Rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    if: github.ref == 'refs/heads/main' && inputs.confirmation == 'YES'
+
+
+    steps:
+
+      # 1. Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Install jq
+      - name: Install jq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq
+
+      # 3. AWS OIDC authentication
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_LIFECYCLE_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: GitHubS3Lifecycle
+
+      # 4. Verify AWS identity
+      - name: Verify AWS identity
+        run: |
+          aws sts get-caller-identity
+
+      # 5. Apply lifecycle rules to all buckets
+      - name: Apply 2-Year S3 Lifecycle Retention
+        shell: bash
+        run: |
+
+          set -u
+
+          # =====================================
+          # CONFIGURATION
+          # =====================================
+
+          AWS_REGION="us-east-1"
+          BUCKET_FILE="buckets.txt"
+          RULE_ID="retain-only-two-years"
+          RETENTION_DAYS=730
+
+          SUCCESS=0
+          FAILED=0
+          VERSIONED=0
+
+          # =====================================
+          # VALIDATE BUCKET FILE
+          # =====================================
+
+          if [[ ! -s "$BUCKET_FILE" ]]; then
+            echo "ERROR: Bucket list is missing or empty."
+            exit 1
+          fi
+
+          # =====================================
+          # TEMPORARY FILES
+          # =====================================
+
+          LIFECYCLE_FILE=$(mktemp)
+          ERROR_FILE=$(mktemp)
+
+          trap 'rm -f "$LIFECYCLE_FILE" "$ERROR_FILE" "${LIFECYCLE_FILE}.new"' EXIT
+
+          # =====================================
+          # PROCESS EACH BUCKET
+          # =====================================
+
+          while IFS= read -r BUCKET || [[ -n "$BUCKET" ]]; do
+
+            # Skip blank lines and comments
+            [[ -z "$BUCKET" || "$BUCKET" =~ ^[[:space:]]*# ]] && continue
+
+            echo ""
+            echo "========================================"
+            echo "Processing bucket: $BUCKET"
+            echo "========================================"
+
+            # Check bucket versioning
+            VERSIONING=$(aws s3api get-bucket-versioning \
+              --bucket "$BUCKET" \
+              --region "$AWS_REGION" \
+              --query 'Status' \
+              --output text 2>/dev/null) || {
+                echo "FAILED: Could not check bucket versioning."
+                ((FAILED++))
+                continue
+              }
+
+            # Read existing lifecycle configuration
+            if aws s3api get-bucket-lifecycle-configuration \
+              --bucket "$BUCKET" \
+              --region "$AWS_REGION" \
+              --output json > "$LIFECYCLE_FILE" 2> "$ERROR_FILE"; then
+
+              echo "Existing lifecycle configuration found."
+
+            else
+
+              if grep -q "NoSuchLifecycleConfiguration" "$ERROR_FILE"; then
+                echo "No existing lifecycle configuration."
+                echo '{"Rules":[]}' > "$LIFECYCLE_FILE"
+              else
+                echo "FAILED: Could not read lifecycle configuration."
+                cat "$ERROR_FILE"
+                ((FAILED++))
+                continue
+              fi
+
+            fi
+
+            # Add or update our lifecycle rule
+            if ! jq \
+              --arg rule_id "$RULE_ID" \
+              --argjson days "$RETENTION_DAYS" '
+                .Rules = (((.Rules // [])
+                  | map(select(.ID != $rule_id))) + [{
+                    "ID": $rule_id,
+                    "Status": "Enabled",
+                    "Filter": {},
+                    "Expiration": {
+                      "Days": $days
+                    }
+                  }])
+              ' "$LIFECYCLE_FILE" > "${LIFECYCLE_FILE}.new"; then
+
+              echo "FAILED: Could not prepare lifecycle JSON."
+              ((FAILED++))
+              continue
+
+            fi
+
+            mv "${LIFECYCLE_FILE}.new" "$LIFECYCLE_FILE"
+
+            # Apply lifecycle configuration
+            if aws s3api put-bucket-lifecycle-configuration \
+              --bucket "$BUCKET" \
+              --region "$AWS_REGION" \
+              --lifecycle-configuration "file://$LIFECYCLE_FILE"; then
+
+              echo "SUCCESS: 730-day lifecycle rule applied."
+              ((SUCCESS++))
+
+              if [[ "$VERSIONING" == "Enabled" ]]; then
+                echo "WARNING: Bucket versioning is enabled."
+                echo "Historical versions need separate lifecycle rules."
+                ((VERSIONED++))
+              fi
+
+            else
+              echo "FAILED: Could not apply lifecycle configuration."
+              ((FAILED++))
+            fi
+
+          done < "$BUCKET_FILE"
+
+          # =====================================
+          # FINAL REPORT
+          # =====================================
+
+          echo ""
+          echo "========================================"
+          echo "FINAL SUMMARY"
+          echo "========================================"
+          echo "AWS Region       : $AWS_REGION"
+          echo "Successful       : $SUCCESS"
+          echo "Failed           : $FAILED"
+          echo "Versioned buckets: $VERSIONED"
+          echo "========================================"
+          if (( FAILED > 0 )); then
+            exit 1
+          fi
+
+          exit 0
