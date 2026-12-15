@@ -1,3 +1,4 @@
+
 name: S3 Lifecycle Retention
 
 on:
@@ -26,43 +27,62 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
+    # Only execute from main when confirmation is YES
+    if: ${{ github.ref == 'refs/heads/main' && inputs.confirmation == 'YES' }}
+
     steps:
 
-      # 1. Checkout repository
+      # =====================================
+      # 1. CHECKOUT REPOSITORY
+      # =====================================
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Install jq
+      # =====================================
+      # 2. INSTALL JQ
+      # =====================================
+
       - name: Install jq
         run: |
           sudo apt-get update
           sudo apt-get install -y jq
 
-      # 3. AWS OIDC authentication
+      # =====================================
+      # 3. AWS OIDC AUTHENTICATION
+      # =====================================
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ secrets.AWS_LIFECYCLE_ROLE_ARN }}
-          aws-region: us-east-1
+          aws-region: ${{ vars.AWS_REGION }}
           role-session-name: GitHubS3Lifecycle
 
-      # 4. Verify AWS identity
+      # =====================================
+      # 4. VERIFY AWS IDENTITY
+      # =====================================
+
       - name: Verify AWS identity
         run: |
           aws sts get-caller-identity
 
-      # 5. Apply lifecycle rules to all buckets
+      # =====================================
+      # 5. APPLY LIFECYCLE RULES
+      # =====================================
+
       - name: Apply 2-Year S3 Lifecycle Retention
         shell: bash
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
         run: |
 
-          set -u
+          set -euo pipefail
 
           # =====================================
           # CONFIGURATION
           # =====================================
 
-          AWS_REGION="us-east-1"
           BUCKET_FILE="buckets.txt"
           RULE_ID="retain-only-two-years"
           RETENTION_DAYS=730
@@ -72,8 +92,13 @@ jobs:
           VERSIONED=0
 
           # =====================================
-          # VALIDATE BUCKET FILE
+          # VALIDATE CONFIGURATION
           # =====================================
+
+          if [[ -z "$AWS_REGION" ]]; then
+            echo "ERROR: AWS_REGION repository variable is missing."
+            exit 1
+          fi
 
           if [[ ! -s "$BUCKET_FILE" ]]; then
             echo "ERROR: Bucket list is missing or empty."
@@ -103,18 +128,25 @@ jobs:
             echo "Processing bucket: $BUCKET"
             echo "========================================"
 
-            # Check bucket versioning
-            VERSIONING=$(aws s3api get-bucket-versioning \
+            # ---------------------------------
+            # CHECK BUCKET VERSIONING
+            # ---------------------------------
+
+            if ! VERSIONING=$(aws s3api get-bucket-versioning \
               --bucket "$BUCKET" \
               --region "$AWS_REGION" \
               --query 'Status' \
-              --output text 2>/dev/null) || {
-                echo "FAILED: Could not check bucket versioning."
-                ((FAILED++))
-                continue
-              }
+              --output text 2>/dev/null); then
 
-            # Read existing lifecycle configuration
+              echo "FAILED: Could not check bucket versioning."
+              FAILED=$((FAILED + 1))
+              continue
+            fi
+
+            # ---------------------------------
+            # READ EXISTING LIFECYCLE CONFIG
+            # ---------------------------------
+
             if aws s3api get-bucket-lifecycle-configuration \
               --bucket "$BUCKET" \
               --region "$AWS_REGION" \
@@ -130,13 +162,16 @@ jobs:
               else
                 echo "FAILED: Could not read lifecycle configuration."
                 cat "$ERROR_FILE"
-                ((FAILED++))
+                FAILED=$((FAILED + 1))
                 continue
               fi
 
             fi
 
-            # Add or update our lifecycle rule
+            # ---------------------------------
+            # ADD OR UPDATE OUR LIFECYCLE RULE
+            # ---------------------------------
+
             if ! jq \
               --arg rule_id "$RULE_ID" \
               --argjson days "$RETENTION_DAYS" '
@@ -152,31 +187,34 @@ jobs:
               ' "$LIFECYCLE_FILE" > "${LIFECYCLE_FILE}.new"; then
 
               echo "FAILED: Could not prepare lifecycle JSON."
-              ((FAILED++))
+              FAILED=$((FAILED + 1))
               continue
 
             fi
 
             mv "${LIFECYCLE_FILE}.new" "$LIFECYCLE_FILE"
 
-            # Apply lifecycle configuration
+            # ---------------------------------
+            # APPLY LIFECYCLE CONFIGURATION
+            # ---------------------------------
+
             if aws s3api put-bucket-lifecycle-configuration \
               --bucket "$BUCKET" \
               --region "$AWS_REGION" \
               --lifecycle-configuration "file://$LIFECYCLE_FILE"; then
 
               echo "SUCCESS: 730-day lifecycle rule applied."
-              ((SUCCESS++))
+              SUCCESS=$((SUCCESS + 1))
 
               if [[ "$VERSIONING" == "Enabled" ]]; then
                 echo "WARNING: Bucket versioning is enabled."
                 echo "Historical versions need separate lifecycle rules."
-                ((VERSIONED++))
+                VERSIONED=$((VERSIONED + 1))
               fi
 
             else
               echo "FAILED: Could not apply lifecycle configuration."
-              ((FAILED++))
+              FAILED=$((FAILED + 1))
             fi
 
           done < "$BUCKET_FILE"
@@ -194,6 +232,7 @@ jobs:
           echo "Failed           : $FAILED"
           echo "Versioned buckets: $VERSIONED"
           echo "========================================"
+
           if (( FAILED > 0 )); then
             exit 1
           fi
