@@ -24,10 +24,7 @@ jobs:
   apply-lifecycle:
     name: Apply S3 Lifecycle Rules
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    if: github.ref == 'refs/heads/main' && inputs.confirmation == 'YES'
-
+    timeout-minutes: 60
 
     steps:
 
