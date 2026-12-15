@@ -1,65 +1,45 @@
 name: S3 Lifecycle Retention
-
 on:
   workflow_dispatch:
-    inputs:
-      confirmation:
-        description: "Confirm applying 730-day expiration"
-        required: true
-        type: choice
-        options:
-          - NO
-          - YES
-        default: NO
-
 permissions:
   contents: read
   id-token: write
 
 concurrency:
-  group: s3-lifecycle-production
+  group: s3-lifecycle-nonproduction
   cancel-in-progress: false
 
 jobs:
   apply-lifecycle:
+    if: github.ref == 'refs/heads/main'
     name: Apply S3 Lifecycle Retention
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
-      # ---------------------------------------
-      # STEP 1: Checkout repository
-      # ---------------------------------------
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
 
-      # ---------------------------------------
-      # STEP 2: Install jq
-      # ---------------------------------------
       - name: Install jq
         run: |
           sudo apt-get update
           sudo apt-get install -y jq
 
-      # ---------------------------------------
-      # STEP 3: AWS OIDC authentication
-      # ---------------------------------------
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e #v6.3.2
         with:
           role-to-assume: ${{ secrets.AWS_LIFECYCLE_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
           role-session-name: GitHubS3Lifecycle
 
-      # ---------------------------------------
-      # STEP 4: Verify AWS identity
-      # ---------------------------------------
       - name: Verify AWS identity
         run: |
           aws sts get-caller-identity
 
       # ---------------------------------------
-      # STEP 5: Apply lifecycle configuration
+      # Apply lifecycle configuration
       # ---------------------------------------
       - name: Apply S3 lifecycle rules
         shell: bash
@@ -70,11 +50,14 @@ jobs:
 
           BUCKET_FILE="buckets.txt"
           RULE_ID="retain-only-two-years"
+          CLEANUP_RULE_ID="cleanup-expired-delete-markers"
           RETENTION_DAYS=730
+          NONCURRENT_DAYS=1
 
           SUCCESS=0
           FAILED=0
           VERSIONED=0
+          PROCESSED=0
 
           # ---------------------------------------
           # Validate inputs
@@ -90,8 +73,8 @@ jobs:
             exit 1
           fi
 
-          if ! grep -q '[^[:space:]]' "$BUCKET_FILE"; then
-            echo "ERROR: Bucket list is empty."
+          if ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$BUCKET_FILE"; then
+            echo "ERROR: Bucket list has no bucket names (only blank lines or comments)."
             exit 1
           fi
 
@@ -107,7 +90,8 @@ jobs:
           echo "======================================"
           echo "S3 Lifecycle Retention Started"
           echo "Region: $AWS_REGION"
-          echo "Retention: $RETENTION_DAYS days"
+          echo "Current-version expiration: $RETENTION_DAYS days"
+          echo "Noncurrent-version expiration: $NONCURRENT_DAYS day(s)"
           echo "======================================"
 
           # ---------------------------------------
@@ -119,6 +103,8 @@ jobs:
             # Skip blank lines and comments
             [[ -z "${BUCKET//[[:space:]]/}" ]] && continue
             [[ "$BUCKET" =~ ^[[:space:]]*# ]] && continue
+
+            PROCESSED=$((PROCESSED + 1))
 
             echo ""
             echo "--------------------------------------"
@@ -179,24 +165,33 @@ jobs:
 
             if ! jq \
               --arg rule_id "$RULE_ID" \
-              --argjson days "$RETENTION_DAYS" '
+              --arg cleanup_id "$CLEANUP_RULE_ID" \
+              --argjson days "$RETENTION_DAYS" \
+              --argjson nc_days "$NONCURRENT_DAYS" '
                 {
                   "Rules": (
                     ((.Rules // [])
-                      | map(select(.ID != $rule_id))) + [{
+                      | map(select(.ID != $rule_id and .ID != $cleanup_id))) + [
+                      {
                         "ID": $rule_id,
                         "Status": "Enabled",
                         "Filter": {},
                         "Expiration": {
                           "Days": $days
                         },
-
-                        # NEW: Expire noncurrent versions too
                         "NoncurrentVersionExpiration": {
-                          "NoncurrentDays": $days
+                          "NoncurrentDays": $nc_days
                         }
-
-                      }]
+                      },
+                      {
+                        "ID": $cleanup_id,
+                        "Status": "Enabled",
+                        "Filter": {},
+                        "Expiration": {
+                          "ExpiredObjectDeleteMarker": true
+                        }
+                      }
+                    ]
                   )
                 }
               ' "$LIFECYCLE_FILE" > "${LIFECYCLE_FILE}.new"; then
@@ -218,12 +213,12 @@ jobs:
               --region "$AWS_REGION" \
               --lifecycle-configuration "file://$LIFECYCLE_FILE"; then
 
-              echo "SUCCESS: Lifecycle rule applied to $BUCKET"
+              echo "SUCCESS: Lifecycle rules applied to $BUCKET"
               SUCCESS=$((SUCCESS + 1))
 
             else
 
-              echo "FAILED: Could not apply lifecycle rule to $BUCKET"
+              echo "FAILED: Could not apply lifecycle rules to $BUCKET"
               FAILED=$((FAILED + 1))
 
             fi
@@ -238,11 +233,18 @@ jobs:
           echo "======================================"
           echo "S3 LIFECYCLE EXECUTION SUMMARY"
           echo "======================================"
-          echo "Successful buckets : $SUCCESS"
-          echo "Failed buckets     : $FAILED"
-          echo "Versioned buckets  : $VERSIONED"
-          echo "Retention period   : $RETENTION_DAYS days"
+          echo "Buckets processed            : $PROCESSED"
+          echo "Successful buckets           : $SUCCESS"
+          echo "Failed buckets               : $FAILED"
+          echo "Versioned buckets            : $VERSIONED"
+          echo "Current-version expiration   : $RETENTION_DAYS days"
+          echo "Noncurrent-version expiration: $NONCURRENT_DAYS day(s)"
           echo "======================================"
+
+          if [[ "$PROCESSED" -eq 0 ]]; then
+            echo "ERROR: No bucket names were processed."
+            exit 1
+          fi
 
           if [[ "$FAILED" -gt 0 ]]; then
             echo "Workflow completed with errors."
