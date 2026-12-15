@@ -166,21 +166,29 @@ jobs:
             fi
 
             # ---------------------------------
-            # ADD OR UPDATE OUR LIFECYCLE RULE
+            # ADD OR UPDATE LIFECYCLE RULE
             # ---------------------------------
+            # IMPORTANT:
+            # Keep only Rules in the input JSON.
+            # Remove response-only fields such as
+            # TransitionDefaultMinimumObjectSize.
 
             if ! jq \
               --arg rule_id "$RULE_ID" \
               --argjson days "$RETENTION_DAYS" '
-                .Rules = (((.Rules // [])
-                  | map(select(.ID != $rule_id))) + [{
-                    "ID": $rule_id,
-                    "Status": "Enabled",
-                    "Filter": {},
-                    "Expiration": {
-                      "Days": $days
-                    }
-                  }])
+                {
+                  "Rules": (
+                    ((.Rules // [])
+                      | map(select(.ID != $rule_id))) + [{
+                        "ID": $rule_id,
+                        "Status": "Enabled",
+                        "Filter": {},
+                        "Expiration": {
+                          "Days": $days
+                        }
+                      }]
+                  )
+                }
               ' "$LIFECYCLE_FILE" > "${LIFECYCLE_FILE}.new"; then
 
               echo "FAILED: Could not prepare lifecycle JSON."
